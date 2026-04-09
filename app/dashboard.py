@@ -1,0 +1,474 @@
+"""
+Credit Risk Intelligence Dashboard
+===================================
+Run from project root:
+    streamlit run app/dashboard.py
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.express as px
+import streamlit as st
+
+# ── Path setup ────────────────────────────────────────────────────────────────
+PROJECT_ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.predict import load_bundle, score_batch, simulate_policy  # noqa: E402
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+CSV_PATH = PROJECT_ROOT / "data" / "accepted_2007_to_2018Q4.csv"
+
+LOAD_COLS: set[str] = {
+    "loan_status", "loan_amnt", "funded_amnt", "term", "int_rate", "installment",
+    "grade", "sub_grade", "purpose", "annual_inc", "dti", "delinq_2yrs",
+    "inq_last_6mths", "open_acc", "pub_rec", "revol_bal", "revol_util",
+    "total_acc", "emp_length", "home_ownership", "earliest_cr_line",
+    "fico_range_low", "fico_range_high", "last_pymnt_amnt",
+    "tot_cur_bal", "total_rev_hi_lim",
+}
+
+# Sensible defaults for lower-signal fields (used in Loan Scorer)
+FIELD_DEFAULTS: dict = {
+    "funded_amnt":     12_000,
+    "installment":     390.0,
+    "delinq_2yrs":     0,
+    "inq_last_6mths":  1,
+    "open_acc":        10,
+    "pub_rec":         0,
+    "revol_bal":       12_000,
+    "revol_util":      "45.0%",
+    "total_acc":       22,
+    "earliest_cr_line":"Jan-2010",
+    "last_pymnt_amnt": 390.0,
+    "tot_cur_bal":     50_000,
+    "total_rev_hi_lim":30_000,
+}
+
+# Top features from SHAP analysis (Section 14 of notebook)
+TOP_FEATURES = [
+    ("home_ownership",   "Categorical"),
+    ("last_pymnt_amnt",  "Numeric"),
+    ("grade",            "Categorical"),
+    ("sub_grade",        "Categorical"),
+    ("inq_last_6mths",   "Numeric"),
+    ("emp_length",       "Numeric"),
+    ("fico_avg",         "Engineered"),
+    ("high_rate_flag",   "Engineered"),
+]
+
+BAND_COLOR = {"Low": "green", "Medium": "orange", "High": "red", "Very High": "darkred"}
+
+# ── Page config ───────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="Credit Risk Dashboard",
+    page_icon="💳",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Cached loaders ────────────────────────────────────────────────────────────
+@st.cache_resource(show_spinner="Loading model artifact…")
+def get_bundle() -> dict:
+    return load_bundle()
+
+
+@st.cache_data(show_spinner="Loading & scoring data sample…")
+def get_scored_sample(n: int = 5_000) -> tuple[pd.DataFrame, np.ndarray]:
+    """Read a sample from the CSV, filter to resolved outcomes, score."""
+    if not CSV_PATH.exists():
+        return pd.DataFrame(), np.array([])
+
+    df = pd.read_csv(
+        CSV_PATH,
+        nrows=80_000,
+        usecols=lambda c: c in LOAD_COLS,
+        low_memory=False,
+    )
+    df = df[df["loan_status"].isin(["Fully Paid", "Charged Off"])].copy()
+    df = df.sample(n=min(n, len(df)), random_state=42).reset_index(drop=True)
+
+    bundle = get_bundle()
+    proba = score_batch(df, bundle)
+    return df, proba
+
+
+# ── Sidebar ───────────────────────────────────────────────────────────────────
+bundle = get_bundle()
+
+with st.sidebar:
+    st.title("💳 Credit Risk")
+    st.caption("Lending Club · XGBoost · 2007–2018")
+    st.divider()
+
+    st.subheader("🎚 Policy Controls")
+    threshold = st.slider(
+        "Approval threshold",
+        min_value=0.05, max_value=0.80, step=0.01,
+        value=float(bundle["threshold"]),
+        help="Applicants with predicted default probability below this value are approved.",
+    )
+
+    st.subheader("💰 Business Parameters")
+    margin = st.number_input(
+        "Interest margin (non-default)", min_value=0.01, max_value=0.50,
+        value=float(bundle["business_assumptions"]["MARGIN"]), step=0.01,
+        format="%.2f",
+    )
+    lgd = st.number_input(
+        "Loss given default", min_value=0.01, max_value=1.00,
+        value=float(bundle["business_assumptions"]["LGD"]), step=0.01,
+        format="%.2f",
+    )
+
+    st.divider()
+    st.caption(f"Model: **{bundle['best_model_name']}**")
+    st.caption(f"Features: **{len(bundle['feature_columns'])}**")
+    st.caption(f"Artifact threshold: **{bundle['threshold']:.2f}**")
+
+# ── Header ────────────────────────────────────────────────────────────────────
+st.title("💳 Credit Risk Intelligence Dashboard")
+st.markdown(
+    "_End-to-end loan default prediction · XGBoost trained on 1.3M Lending Club applications (2007–2018)_"
+)
+st.divider()
+
+# ── Tabs ──────────────────────────────────────────────────────────────────────
+tab_perf, tab_policy, tab_scorer = st.tabs([
+    "📊 Model Performance",
+    "🎯 Policy Simulator",
+    "🔍 Loan Scorer",
+])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TAB 1 — MODEL PERFORMANCE
+# ═══════════════════════════════════════════════════════════════════════════════
+with tab_perf:
+    m = bundle["metrics"]
+
+    st.subheader("Model Quality Metrics")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("ROC-AUC",          f"{m['roc_auc']:.4f}",  help="Area under the ROC curve")
+    c2.metric("PR-AUC",           f"{m['pr_auc']:.4f}",   help="Average precision (imbalanced-class metric)")
+    c3.metric("F1 Score",         f"{m['f1']:.4f}",       help="At optimal threshold")
+    c4.metric("Precision",        f"{m['precision']:.4f}")
+    c5.metric("Recall",           f"{m['recall']:.4f}")
+
+    st.divider()
+    col_l, col_r = st.columns([1, 1])
+
+    with col_l:
+        st.subheader("Threshold Trade-off Summary")
+        tradeoff = pd.DataFrame({
+            "Threshold": [0.10, 0.20, 0.30],
+            "Approval Rate": ["57.5%", "74.0%", "84.3%"],
+            "Bad Rate":      ["1.7%",  "4.3%",  "6.7%"],
+            "Profit/Loan":   ["$1,455", "$1,332", "$1,108"],
+            "Note":          ["Conservative", "✅ Optimal", "Aggressive"],
+        })
+        st.dataframe(tradeoff, use_container_width=True, hide_index=True)
+
+        st.subheader("Baseline vs. Model Comparison")
+        comparison = pd.DataFrame({
+            "Strategy":       ["No model (approve all)", "Model at threshold 0.20"],
+            "Approval Rate":  ["100%",  "74%"],
+            "Bad Rate":       ["~20%",  "4.3%"],
+            "Est. Profit/Loan": ["~$580", "$1,332"],
+        })
+        st.dataframe(comparison, use_container_width=True, hide_index=True)
+
+    with col_r:
+        st.subheader("Top Feature Drivers (SHAP)")
+        feat_df = pd.DataFrame(TOP_FEATURES, columns=["Feature", "Type"])
+        feat_df.index = feat_df.index + 1
+        st.dataframe(feat_df, use_container_width=True)
+
+        st.subheader("Full Metrics")
+        metrics_df = pd.Series(m).round(4).rename("Value").to_frame()
+        st.dataframe(metrics_df, use_container_width=True)
+
+    st.divider()
+    st.subheader("Engineered Features")
+    st.markdown("""
+| Feature | Formula | Business meaning |
+|---|---|---|
+| `monthly_debt_burden` | installment / (annual_inc/12 + 1) | Monthly payment as share of income |
+| `util_bal_ratio` | revol_util / (revol_bal + 1) | Revolving credit stress |
+| `loan_to_income` | loan_amnt / (annual_inc + 1) | Loan size relative to income |
+| `open_acc_ratio` | open_acc / (total_acc + 1) | Active credit line share |
+| `high_rate_flag` | int_rate > 20 | Binary high-risk pricing flag |
+| `poor_fico_flag` | fico_avg < 660 | Sub-prime credit quality flag |
+""")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TAB 2 — POLICY SIMULATOR
+# ═══════════════════════════════════════════════════════════════════════════════
+with tab_policy:
+    st.subheader("Dynamic Policy Frontier")
+    st.caption("Computed on a 5,000-row random sample from the dataset — uses true loan outcomes.")
+
+    df_sample, proba = get_scored_sample()
+
+    if len(df_sample) == 0:
+        st.warning(f"Dataset not found at `{CSV_PATH}`. Place the CSV and rerun.")
+    else:
+        y_true     = (df_sample["loan_status"] == "Charged Off").astype(int).values
+        loan_amnt  = df_sample["loan_amnt"].fillna(df_sample["loan_amnt"].median()).values
+
+        policy_df = simulate_policy(proba, y_true, loan_amnt, margin=margin, lgd=lgd)
+
+        # ── Key stats at selected threshold ─────────────────────────────────
+        nearest_idx = (policy_df["threshold"] - threshold).abs().idxmin()
+        row = policy_df.loc[nearest_idx]
+
+        st.subheader(f"At selected threshold: {threshold:.2f}")
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Approval Rate",    f"{row['approval_rate']:.1%}")
+        k2.metric("Bad Rate",         f"{row['approved_bad_rate']:.1%}" if not np.isnan(row['approved_bad_rate']) else "N/A")
+        k3.metric("Avg Profit/Loan",  f"${row['profit_per_loan']:,.0f}" if not np.isnan(row['profit_per_loan']) else "N/A")
+        k4.metric("Total Profit",     f"${row['total_profit']:,.0f}")
+
+        st.divider()
+
+        # ── Policy frontier chart ────────────────────────────────────────────
+        chart_df = policy_df.dropna(subset=["profit_per_loan"])
+        current_approval = float(row["approval_rate"])
+
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(
+            x=chart_df["approval_rate"],
+            y=chart_df["profit_per_loan"],
+            mode="lines+markers",
+            name="Policy frontier",
+            line=dict(color="#4C78A8", width=3),
+            marker=dict(size=8),
+            hovertemplate=(
+                "Approval Rate: %{x:.1%}<br>"
+                "Profit/Loan: $%{y:,.0f}<br>"
+                "Threshold: %{customdata:.2f}<extra></extra>"
+            ),
+            customdata=chart_df["threshold"],
+        ))
+        # Marker for selected threshold
+        fig.add_vline(
+            x=current_approval,
+            line_dash="dash",
+            line_color="#E45756",
+            annotation_text=f"Selected ({threshold:.2f})",
+            annotation_position="top right",
+        )
+        fig.update_layout(
+            title="Approval Rate vs. Average Profit per Approved Loan",
+            xaxis_title="Approval Rate",
+            yaxis_title="Avg Profit per Approved Loan ($)",
+            xaxis_tickformat=".0%",
+            yaxis_tickprefix="$",
+            yaxis_tickformat=",.0f",
+            height=420,
+            margin=dict(l=40, r=40, t=60, b=40),
+            plot_bgcolor="#f9f9f9",
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+        # ── Threshold breakdown table ────────────────────────────────────────
+        st.subheader("Full Threshold Breakdown")
+
+        display_df = policy_df.copy()
+        display_df["approval_rate"]     = display_df["approval_rate"].map("{:.1%}".format)
+        display_df["approved_bad_rate"] = display_df["approved_bad_rate"].map(
+            lambda x: f"{x:.1%}" if not np.isnan(x) else "—"
+        )
+        display_df["profit_per_loan"] = display_df["profit_per_loan"].map(
+            lambda x: f"${x:,.0f}" if not np.isnan(x) else "—"
+        )
+        display_df["total_profit"] = display_df["total_profit"].map("${:,.0f}".format)
+        display_df.columns = ["Threshold", "Approval Rate", "Bad Rate", "Profit/Loan", "Total Profit"]
+
+        st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+        # ── Risk score distribution ──────────────────────────────────────────
+        st.divider()
+        st.subheader("Risk Score Distribution")
+        col_hist_l, col_hist_r = st.columns(2)
+
+        with col_hist_l:
+            fig_hist = go.Figure()
+            for label, color in [("Fully Paid", "#4C78A8"), ("Charged Off", "#E45756")]:
+                mask = df_sample["loan_status"] == label
+                fig_hist.add_trace(go.Histogram(
+                    x=proba[mask], nbinsx=40, name=label,
+                    opacity=0.65, marker_color=color,
+                    histnorm="probability density",
+                ))
+            fig_hist.add_vline(x=threshold, line_dash="dash", line_color="black",
+                               annotation_text=f"Threshold {threshold:.2f}")
+            fig_hist.update_layout(
+                title="Predicted PD by True Loan Status",
+                xaxis_title="Default Probability",
+                yaxis_title="Density",
+                barmode="overlay",
+                height=360,
+                margin=dict(l=40, r=20, t=50, b=40),
+                plot_bgcolor="#f9f9f9",
+            )
+            st.plotly_chart(fig_hist, use_container_width=True)
+
+        with col_hist_r:
+            # Bad rate by predicted risk band
+            bands = pd.cut(
+                proba,
+                bins=[0, 0.10, 0.20, 0.40, 1.0],
+                labels=["Low\n(<10%)", "Medium\n(10-20%)", "High\n(20-40%)", "Very High\n(>40%)"],
+            )
+            band_stats = pd.DataFrame({"band": bands, "default": y_true}).groupby("band", observed=True)["default"].mean()
+            fig_band = px.bar(
+                x=band_stats.index.astype(str),
+                y=band_stats.values,
+                color=band_stats.index.astype(str),
+                color_discrete_sequence=["#54A24B", "#F58518", "#E45756", "#9B0000"],
+                labels={"x": "Risk Band", "y": "Actual Default Rate"},
+                title="Actual Default Rate by Predicted Risk Band",
+            )
+            fig_band.update_layout(
+                yaxis_tickformat=".0%", showlegend=False, height=360,
+                margin=dict(l=40, r=20, t=50, b=40), plot_bgcolor="#f9f9f9",
+            )
+            st.plotly_chart(fig_band, use_container_width=True)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TAB 3 — LOAN SCORER
+# ═══════════════════════════════════════════════════════════════════════════════
+with tab_scorer:
+    st.subheader("Score an Individual Loan Application")
+    st.caption("Fill in the applicant details below. All other fields use dataset median defaults.")
+
+    with st.form("loan_form"):
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+            st.markdown("**📋 Loan Details**")
+            loan_amnt_in  = st.number_input("Loan Amount ($)",   min_value=500,   max_value=40_000, value=12_000, step=500)
+            term_in       = st.selectbox("Term", ["36 months", "60 months"])
+            int_rate_in   = st.number_input("Interest Rate (%)", min_value=5.0,   max_value=31.0,   value=13.5,   step=0.25)
+            purpose_in    = st.selectbox("Purpose", [
+                "debt_consolidation", "credit_card", "home_improvement",
+                "other", "major_purchase", "small_business", "car",
+                "medical", "moving", "vacation", "house", "wedding",
+                "renewable_energy", "educational",
+            ])
+
+        with col2:
+            st.markdown("**👤 Borrower Profile**")
+            annual_inc_in = st.number_input("Annual Income ($)", min_value=10_000, max_value=500_000, value=65_000, step=1_000)
+            dti_in        = st.number_input("Debt-to-Income (DTI)", min_value=0.0, max_value=60.0, value=18.0, step=0.5)
+            emp_length_in = st.selectbox("Employment Length", [
+                "< 1 year", "1 year", "2 years", "3 years", "4 years",
+                "5 years", "6 years", "7 years", "8 years", "9 years", "10+ years",
+            ], index=5)
+            home_ownership_in = st.selectbox("Home Ownership", ["RENT", "MORTGAGE", "OWN"])
+
+        with col3:
+            st.markdown("**📈 Credit History**")
+            fico_low_in  = st.number_input("FICO Low",  min_value=580, max_value=850, value=675, step=5)
+            fico_high_in = st.number_input("FICO High", min_value=580, max_value=855, value=679, step=5)
+            grade_in     = st.selectbox("Grade",     ["A", "B", "C", "D", "E", "F", "G"])
+            sub_grade_in = st.selectbox("Sub-grade", [
+                f"{g}{n}" for g in "ABCDEFG" for n in range(1, 6)
+            ], index=12)  # C3
+
+        submitted = st.form_submit_button("🔍 Score Application", use_container_width=True)
+
+    if submitted:
+        row = {
+            "loan_amnt":        loan_amnt_in,
+            "funded_amnt":      loan_amnt_in,
+            "term":             term_in,
+            "int_rate":         f"{int_rate_in}%",
+            "installment":      round(loan_amnt_in * (int_rate_in / 1200) /
+                                      (1 - (1 + int_rate_in / 1200) **
+                                       (-int(term_in.split()[0]))), 2),
+            "grade":            grade_in,
+            "sub_grade":        sub_grade_in,
+            "purpose":          purpose_in,
+            "annual_inc":       annual_inc_in,
+            "dti":              dti_in,
+            "emp_length":       emp_length_in,
+            "home_ownership":   home_ownership_in,
+            "fico_range_low":   fico_low_in,
+            "fico_range_high":  fico_high_in,
+            **FIELD_DEFAULTS,
+        }
+
+
+        from src.predict import score_single as _score_single
+        prob, decision, band = _score_single(row, bundle)
+
+        st.divider()
+        res_col1, res_col2, res_col3 = st.columns(3)
+
+        with res_col1:
+            st.metric("Default Probability", f"{prob:.1%}")
+            gauge = go.Figure(go.Indicator(
+                mode="gauge+number",
+                value=prob * 100,
+                number={"suffix": "%", "font": {"size": 28}},
+                gauge={
+                    "axis": {"range": [0, 100]},
+                    "bar": {"color": BAND_COLOR.get(band, "gray")},
+                    "steps": [
+                        {"range": [0, 10],  "color": "#d4edda"},
+                        {"range": [10, 20], "color": "#fff3cd"},
+                        {"range": [20, 40], "color": "#ffd5d5"},
+                        {"range": [40, 100],"color": "#f5c6cb"},
+                    ],
+                    "threshold": {
+                        "line": {"color": "black", "width": 3},
+                        "thickness": 0.75,
+                        "value": threshold * 100,
+                    },
+                },
+                title={"text": "Risk Score"},
+            ))
+            gauge.update_layout(height=260, margin=dict(l=20, r=20, t=40, b=10))
+            st.plotly_chart(gauge, use_container_width=True)
+
+        with res_col2:
+            st.markdown(f"### Decision")
+            if decision == "Approve":
+                st.success(f"✅ **APPROVE**\nPD {prob:.1%} < threshold {threshold:.2f}")
+            else:
+                st.error(f"❌ **DECLINE**\nPD {prob:.1%} ≥ threshold {threshold:.2f}")
+            st.markdown(f"**Risk Band:** :{BAND_COLOR.get(band,'gray')}[{band}]")
+
+        with res_col3:
+            st.markdown("### Application Summary")
+            summary = {
+                "Loan Amount":    f"${loan_amnt_in:,}",
+                "Term":           term_in,
+                "Interest Rate":  f"{int_rate_in}%",
+                "Grade":          grade_in,
+                "FICO Range":     f"{fico_low_in}–{fico_high_in}",
+                "Annual Income":  f"${annual_inc_in:,}",
+                "DTI":            f"{dti_in}%",
+                "Home Ownership": home_ownership_in,
+            }
+            st.table(pd.Series(summary).rename("Value"))
+
+        st.divider()
+        st.markdown(
+            f"> **Interpretation:** The model estimates a **{prob:.1%}** probability of default "
+            f"for this application. The current approval policy uses a threshold of **{threshold:.2f}**, "
+            f"meaning applications below that probability are approved. "
+            f"This applicant falls in the **{band}** risk band "
+            f"({'below' if prob < threshold else 'above'} the threshold)."
+        )
+
