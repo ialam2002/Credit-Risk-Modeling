@@ -1,1 +1,45 @@
+# ── Large data files ──────────────────────────────────────────────────────────
 data/
+*.csv
+*.parquet
+*.feather
+*.h5
+*.hdf5
+
+# ── Model artifacts (large binaries) ─────────────────────────────────────────
+artifacts/
+*.joblib
+*.pkl
+*.pickle
+
+# ── Python runtime ────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── Jupyter ───────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+
+# ── IDE ───────────────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.iml
+
+# ── OS noise ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Temp / scratch files ──────────────────────────────────────────────────────
+_test_out*.txt
+_dash_check.txt
+_deps_check.txt
+_git_tracked.txt
+_git_check.txt
