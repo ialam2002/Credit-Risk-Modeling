@@ -1,5 +1,7 @@
 import sys
-sys.path.insert(0, r"C:\Users\Iftekhar Alam\PycharmProjects\CreditRiskModelliing")
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src.predict import load_bundle, score_single, simulate_policy
 import numpy as np
 

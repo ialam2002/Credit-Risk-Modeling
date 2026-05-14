@@ -552,6 +552,153 @@ with tab_automation:
         k3.metric("Mean PD", f"{scored_df['pd_score'].mean():.4f}")
         k4.metric("Threshold Used", f"{threshold:.2f}")
 
+        st.subheader("Batch Analytics")
+        approved_mask = scored_df["decision"].eq("Approve")
+        approved_count = int(approved_mask.sum())
+        high_risk_share = scored_df["risk_band"].isin(["High", "Very High"]).mean()
+
+        loan_for_calc = (
+            scored_df["loan_amnt"].fillna(scored_df["loan_amnt"].median()).astype(float)
+            if "loan_amnt" in scored_df.columns
+            else pd.Series(np.full(len(scored_df), 15_000.0), index=scored_df.index)
+        )
+        expected_profit_vec = (
+            (1.0 - scored_df["pd_score"]) * margin * loan_for_calc
+            - scored_df["pd_score"] * lgd * loan_for_calc
+        )
+        expected_loss_vec = scored_df["pd_score"] * lgd * loan_for_calc
+
+        expected_total_profit = float(expected_profit_vec[approved_mask].sum())
+        expected_total_loss = float(expected_loss_vec[approved_mask].sum())
+        expected_profit_per_approved = (
+            expected_total_profit / approved_count if approved_count else np.nan
+        )
+
+        a1, a2, a3, a4, a5 = st.columns(5)
+        a1.metric("Median PD", f"{scored_df['pd_score'].median():.4f}")
+        a2.metric("High/Very High Risk", f"{high_risk_share:.1%}")
+        a3.metric("Approved Loans", f"{approved_count:,}")
+        a4.metric("Expected Profit (Approved)", f"${expected_total_profit:,.0f}")
+        a5.metric(
+            "Expected Profit / Approved",
+            "N/A" if np.isnan(expected_profit_per_approved) else f"${expected_profit_per_approved:,.0f}",
+        )
+
+        ch_l, ch_r = st.columns(2)
+        with ch_l:
+            fig_pd = go.Figure()
+            fig_pd.add_trace(go.Histogram(
+                x=scored_df["pd_score"],
+                nbinsx=40,
+                marker={"color": "#4C78A8"},
+                opacity=0.8,
+                name="PD score",
+            ))
+            fig_pd.add_vline(
+                x=threshold,
+                line_dash="dash",
+                line_color="black",
+                annotation_text=f"Threshold {threshold:.2f}",
+            )
+            fig_pd.update_layout(
+                title="PD Score Distribution",
+                xaxis_title="Predicted Default Probability",
+                yaxis_title="Count",
+                plot_bgcolor="#f9f9f9",
+                height=340,
+                margin=dict(l=40, r=20, t=50, b=40),
+            )
+            st.plotly_chart(fig_pd, use_container_width=True)
+
+        with ch_r:
+            decision_counts = scored_df["decision"].value_counts().reindex(["Approve", "Decline"], fill_value=0)
+            fig_decision = go.Figure(go.Pie(
+                labels=decision_counts.index,
+                values=decision_counts.values,
+                hole=0.45,
+                marker={"colors": ["#54A24B", "#E45756"]},
+                textinfo="label+percent",
+            ))
+            fig_decision.update_layout(
+                title="Decision Mix",
+                height=340,
+                margin=dict(l=20, r=20, t=50, b=20),
+            )
+            st.plotly_chart(fig_decision, use_container_width=True)
+
+        ch2_l, ch2_r = st.columns(2)
+        with ch2_l:
+            band_order = ["Low", "Medium", "High", "Very High"]
+            band_counts = scored_df["risk_band"].value_counts().reindex(band_order, fill_value=0)
+            fig_bands = go.Figure(go.Bar(
+                x=band_counts.index,
+                y=band_counts.values,
+                marker={"color": ["#54A24B", "#F58518", "#E45756", "#9B0000"]},
+                text=band_counts.values,
+                textposition="outside",
+            ))
+            fig_bands.update_layout(
+                title="Applicants by Risk Band",
+                xaxis_title="Risk Band",
+                yaxis_title="Count",
+                plot_bgcolor="#f9f9f9",
+                height=340,
+                margin=dict(l=40, r=20, t=50, b=40),
+            )
+            st.plotly_chart(fig_bands, use_container_width=True)
+
+        with ch2_r:
+            if "grade" in scored_df.columns:
+                grade_pd = (
+                    scored_df.groupby("grade", observed=True)["pd_score"]
+                    .mean()
+                    .sort_index()
+                    .reset_index(name="mean_pd")
+                )
+                fig_grade = px.bar(
+                    grade_pd,
+                    x="grade",
+                    y="mean_pd",
+                    color="mean_pd",
+                    color_continuous_scale=["#54A24B", "#F58518", "#E45756"],
+                    labels={"grade": "Grade", "mean_pd": "Mean PD"},
+                    title="Mean PD by Grade",
+                )
+                fig_grade.update_layout(
+                    plot_bgcolor="#f9f9f9",
+                    height=340,
+                    margin=dict(l=40, r=20, t=50, b=40),
+                )
+                st.plotly_chart(fig_grade, use_container_width=True)
+            else:
+                st.info("Grade column not present in this upload; skipping grade analytics.")
+
+        st.subheader("Highest-Risk Cohorts")
+        cohort_keys = [c for c in ["grade", "purpose"] if c in scored_df.columns]
+        if cohort_keys:
+            cohort_df = (
+                scored_df.groupby(cohort_keys, observed=True)
+                .agg(
+                    applicants=("pd_score", "size"),
+                    mean_pd=("pd_score", "mean"),
+                    approval_rate=("decision", lambda s: s.eq("Approve").mean()),
+                )
+                .reset_index()
+                .sort_values(["mean_pd", "applicants"], ascending=[False, False])
+                .head(10)
+            )
+            cohort_df["mean_pd"] = cohort_df["mean_pd"].map(lambda v: f"{v:.2%}")
+            cohort_df["approval_rate"] = cohort_df["approval_rate"].map(lambda v: f"{v:.1%}")
+            st.dataframe(cohort_df, use_container_width=True, hide_index=True)
+        else:
+            st.info("No cohort fields (`grade`, `purpose`) found in this upload.")
+
+        with st.expander("Expected Loss Details"):
+            st.write(
+                f"Expected loss on approved loans: **${expected_total_loss:,.0f}** "
+                f"(using LGD={lgd:.0%} and applicant-level predicted default probabilities)."
+            )
+
         preview_cols = [
             c for c in [
                 "loan_amnt", "grade", "sub_grade", "int_rate", "annual_inc", "dti",
