@@ -280,17 +280,93 @@ def simulate_policy(
     return pd.DataFrame(rows)
 
 
-# ── CLI smoke-test ─────────────────────────────────────────────────────────────
-if __name__ == "__main__":
-    csv_path = sys.argv[1] if len(sys.argv) > 1 else None
-    if csv_path is None:
-        print("Usage: python -m src.predict <path/to/csv>")
+# ── Batch scoring CLI ─────────────────────────────────────────────────────────
+def run_batch_cli(argv: list[str] | None = None) -> None:
+    """
+    Score a CSV of loan applications and write decisions to an output file.
+
+    Usage
+    -----
+        python -m src.predict --input applicants.csv --output decisions.csv
+        python -m src.predict --input applicants.csv --threshold 0.25 --report
+    """
+    import argparse
+    from datetime import datetime
+
+    parser = argparse.ArgumentParser(
+        prog="src.predict",
+        description="Score a batch of loan applications using the trained credit risk model.",
+    )
+    parser.add_argument("--input",     "-i", required=True, help="Path to input CSV of raw applicant data.")
+    parser.add_argument("--output",    "-o", default=None,  help="Path for scored output CSV. Defaults to <input>_scored.csv.")
+    parser.add_argument("--threshold", "-t", type=float, default=None, help="Override the model's stored approval threshold.")
+    parser.add_argument("--nrows",     "-n", type=int, default=None, help="Only score the first N rows (useful for testing).")
+    parser.add_argument("--report",    "-r", action="store_true", help="Auto-generate an HTML portfolio report after scoring.")
+    parser.add_argument("--bundle",    "-b", default=None, help="Path to a non-default model bundle (.joblib).")
+    args = parser.parse_args(argv)
+
+    input_path  = Path(args.input)
+    output_path = Path(args.output) if args.output else input_path.with_name(
+        input_path.stem + "_scored.csv"
+    )
+
+    if not input_path.exists():
+        print(f"[ERROR] Input file not found: {input_path}")
         sys.exit(1)
 
-    bundle = load_bundle()
-    df = pd.read_csv(csv_path, nrows=200, low_memory=False)
+    # ── Load model ────────────────────────────────────────────────────────────
+    print(f"Loading model bundle...")
+    bundle = load_bundle(args.bundle)
+    threshold = args.threshold if args.threshold is not None else bundle["threshold"]
+    print(f"  model        : {bundle['best_model_name']}")
+    print(f"  threshold    : {threshold:.3f}")
+    print(f"  features     : {len(bundle['feature_columns'])}")
+
+    # ── Load & score data ─────────────────────────────────────────────────────
+    print(f"\nLoading '{input_path.name}'...")
+    df = pd.read_csv(input_path, nrows=args.nrows, low_memory=False)
+    print(f"  rows loaded  : {len(df):,}")
+
+    print("Scoring applicants...")
     proba = score_batch(df, bundle)
-    print(f"Scored {len(proba)} rows  |  mean PD: {proba.mean():.4f}")
-    print(f"Approvals at threshold {bundle['threshold']:.2f}: "
-          f"{(proba < bundle['threshold']).sum()} / {len(proba)}")
+
+    # ── Append decision columns ───────────────────────────────────────────────
+    df["pd_score"]  = proba.round(4)
+    df["decision"]  = np.where(proba < threshold, "Approve", "Decline")
+    df["risk_band"] = [_risk_band(p) for p in proba]
+
+    # ── Summary stats ─────────────────────────────────────────────────────────
+    n_approve  = (df["decision"] == "Approve").sum()
+    n_decline  = (df["decision"] == "Decline").sum()
+    mean_pd    = proba.mean()
+    band_counts = df["risk_band"].value_counts().to_dict()
+
+    print(f"\n── Batch Scoring Summary ──────────────────────────────")
+    print(f"  total applicants : {len(df):,}")
+    print(f"  approved         : {n_approve:,}  ({n_approve/len(df):.1%})")
+    print(f"  declined         : {n_decline:,}  ({n_decline/len(df):.1%})")
+    print(f"  mean PD score    : {mean_pd:.4f}")
+    print(f"  risk bands       : {band_counts}")
+    print(f"────────────────────────────────────────────────────────")
+
+    # ── Write output CSV ──────────────────────────────────────────────────────
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(output_path, index=False)
+    print(f"\nScored file saved → {output_path}")
+
+    # ── Optional HTML report ──────────────────────────────────────────────────
+    if args.report:
+        import importlib, sys as _sys
+        _sys.path.insert(0, str(Path(__file__).parent.parent))
+        generate_report = importlib.import_module("src.report").generate_report
+
+        report_path = output_path.with_suffix(".html")
+        generate_report(df, bundle, threshold=threshold, output_path=report_path)
+        print(f"Report saved      → {report_path}")
+
+    print(f"\nDone. ({datetime.now().strftime('%H:%M:%S')})")
+
+
+if __name__ == "__main__":
+    run_batch_cli()
 

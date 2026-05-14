@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -20,7 +21,12 @@ import streamlit as st
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.predict import load_bundle, score_batch, simulate_policy  # noqa: E402
+from src.predict import load_bundle, score_batch, simulate_policy, _risk_band  # noqa: E402
+
+try:
+    from src.report import generate_report  # noqa: E402
+except ImportError:
+    generate_report = None
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 CSV_PATH = PROJECT_ROOT / "data" / "accepted_2007_to_2018Q4.csv"
@@ -140,10 +146,11 @@ st.markdown(
 st.divider()
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
-tab_perf, tab_policy, tab_scorer = st.tabs([
-    "📊 Model Performance",
-    "🎯 Policy Simulator",
-    "🔍 Loan Scorer",
+tab_perf, tab_policy, tab_scorer, tab_automation = st.tabs([
+     "📊 Model Performance",
+     "🎯 Policy Simulator",
+     "🔍 Loan Scorer",
+    "⚙️ Automation Hub",
 ])
 
 
@@ -165,24 +172,47 @@ with tab_perf:
     col_l, col_r = st.columns([1, 1])
 
     with col_l:
-        st.subheader("Threshold Trade-off Summary")
-        tradeoff = pd.DataFrame({
-            "Threshold": [0.10, 0.20, 0.30],
-            "Approval Rate": ["57.5%", "74.0%", "84.3%"],
-            "Bad Rate":      ["1.7%",  "4.3%",  "6.7%"],
-            "Profit/Loan":   ["$1,455", "$1,332", "$1,108"],
-            "Note":          ["Conservative", "✅ Optimal", "Aggressive"],
-        })
-        st.dataframe(tradeoff, use_container_width=True, hide_index=True)
+        st.subheader("Policy Snapshot (Live Sample)")
+        df_perf, proba_perf = get_scored_sample()
+        if len(df_perf) == 0:
+            st.info("Policy snapshot unavailable until the dataset is present.")
+        else:
+            y_perf = (df_perf["loan_status"] == "Charged Off").astype(int).values
+            loan_perf = df_perf["loan_amnt"].fillna(df_perf["loan_amnt"].median()).values
+            policy_perf = simulate_policy(proba_perf, y_perf, loan_perf, margin=margin, lgd=lgd)
 
-        st.subheader("Baseline vs. Model Comparison")
-        comparison = pd.DataFrame({
-            "Strategy":       ["No model (approve all)", "Model at threshold 0.20"],
-            "Approval Rate":  ["100%",  "74%"],
-            "Bad Rate":       ["~20%",  "4.3%"],
-            "Est. Profit/Loan": ["~$580", "$1,332"],
-        })
-        st.dataframe(comparison, use_container_width=True, hide_index=True)
+            focus_thresholds = [0.10, float(bundle["threshold"]), 0.30]
+            rows = []
+            for t in focus_thresholds:
+                idx = (policy_perf["threshold"] - t).abs().idxmin()
+                r = policy_perf.loc[idx]
+                rows.append({
+                    "Threshold": f"{r['threshold']:.2f}",
+                    "Approval Rate": f"{r['approval_rate']:.1%}",
+                    "Bad Rate": "—" if np.isnan(r["approved_bad_rate"]) else f"{r['approved_bad_rate']:.1%}",
+                    "Profit/Loan": "—" if np.isnan(r["profit_per_loan"]) else f"${r['profit_per_loan']:,.0f}",
+                })
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+            st.subheader("Baseline vs. Model")
+            baseline_profit = np.where(y_perf == 0, margin * loan_perf, -lgd * loan_perf)
+            idx_sel = (policy_perf["threshold"] - float(bundle["threshold"])).abs().idxmin()
+            r_sel = policy_perf.loc[idx_sel]
+            comparison = pd.DataFrame([
+                {
+                    "Strategy": "No model (approve all)",
+                    "Approval Rate": "100.0%",
+                    "Bad Rate": f"{y_perf.mean():.1%}",
+                    "Profit/Loan": f"${float(np.mean(baseline_profit)):,.0f}",
+                },
+                {
+                    "Strategy": f"Model (threshold {r_sel['threshold']:.2f})",
+                    "Approval Rate": f"{r_sel['approval_rate']:.1%}",
+                    "Bad Rate": "—" if np.isnan(r_sel["approved_bad_rate"]) else f"{r_sel['approved_bad_rate']:.1%}",
+                    "Profit/Loan": "—" if np.isnan(r_sel["profit_per_loan"]) else f"${r_sel['profit_per_loan']:,.0f}",
+                },
+            ])
+            st.dataframe(comparison, use_container_width=True, hide_index=True)
 
     with col_r:
         st.subheader("Top Feature Drivers (SHAP)")
@@ -305,7 +335,7 @@ with tab_policy:
                 mask = df_sample["loan_status"] == label
                 fig_hist.add_trace(go.Histogram(
                     x=proba[mask], nbinsx=40, name=label,
-                    opacity=0.65, marker_color=color,
+                    opacity=0.65, marker={"color": color},
                     histnorm="probability density",
                 ))
             fig_hist.add_vline(x=threshold, line_dash="dash", line_color="black",
@@ -472,3 +502,106 @@ with tab_scorer:
             f"({'below' if prob < threshold else 'above'} the threshold)."
         )
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TAB 4 — AUTOMATION HUB
+# ═══════════════════════════════════════════════════════════════════════════════
+with tab_automation:
+    st.subheader("Batch Decision Automation")
+    st.caption("Upload CSV files, run the saved model, and export scored decisions.")
+
+    upload = st.file_uploader(
+        "Upload applicant CSV",
+        type=["csv"],
+        help="Include raw applicant columns used by the model. Missing fields are imputed where possible.",
+    )
+
+    col_run, col_report = st.columns([1, 1])
+    with col_run:
+        run_batch = st.button("Run Batch Scoring", use_container_width=True)
+    with col_report:
+        include_html_report = st.toggle(
+            "Generate HTML report",
+            value=False,
+            help="Creates a shareable portfolio report using src.report when available.",
+        )
+
+    if upload is not None and run_batch:
+        try:
+            df_in = pd.read_csv(upload, low_memory=False)
+        except Exception as exc:
+            st.error(f"Could not read uploaded CSV: {exc}")
+            st.stop()
+
+        if df_in.empty:
+            st.warning("Uploaded CSV is empty.")
+            st.stop()
+
+        with st.spinner("Scoring uploaded applicants..."):
+            proba = score_batch(df_in, bundle)
+            scored_df = df_in.copy()
+            scored_df["pd_score"] = proba.round(4)
+            scored_df["decision"] = np.where(proba < threshold, "Approve", "Decline")
+            scored_df["risk_band"] = [_risk_band(float(p)) for p in proba]
+
+        st.success("Batch scoring complete.")
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Applicants", f"{len(scored_df):,}")
+        k2.metric("Approval Rate", f"{scored_df['decision'].eq('Approve').mean():.1%}")
+        k3.metric("Mean PD", f"{scored_df['pd_score'].mean():.4f}")
+        k4.metric("Threshold Used", f"{threshold:.2f}")
+
+        preview_cols = [
+            c for c in [
+                "loan_amnt", "grade", "sub_grade", "int_rate", "annual_inc", "dti",
+                "pd_score", "decision", "risk_band",
+            ] if c in scored_df.columns
+        ]
+        st.dataframe(scored_df[preview_cols].head(100), use_container_width=True)
+
+        csv_payload = scored_df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="Download Scored CSV",
+            data=csv_payload,
+            file_name="scored_applicants.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+        if include_html_report:
+            if generate_report is None:
+                st.warning("HTML report module unavailable. Ensure src/report.py exists.")
+            else:
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as tmp:
+                        report_path = Path(tmp.name)
+
+                    generate_report(
+                        scored_df=scored_df,
+                        bundle=bundle,
+                        threshold=float(threshold),
+                        output_path=report_path,
+                    )
+                    report_bytes = report_path.read_bytes()
+                    report_path.unlink(missing_ok=True)
+
+                    st.download_button(
+                        label="Download HTML Portfolio Report",
+                        data=report_bytes,
+                        file_name="portfolio_report.html",
+                        mime="text/html",
+                        use_container_width=True,
+                    )
+                except Exception as exc:
+                    st.error(f"Report generation failed: {exc}")
+
+    st.divider()
+    st.markdown(
+        """
+**Automation notes**
+- Uses the trained bundle in `artifacts/credit_risk_model_bundle.joblib`.
+- Keeps notebook focused on EDA/training while this app handles decision workflows.
+- The same threshold slider applies to single scoring and batch scoring.
+"""
+    )

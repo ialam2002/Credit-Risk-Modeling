@@ -17,3 +17,9 @@ plotly>=5.20
 # Dashboard
 streamlit>=1.35
 
+# Automation layer (API + batch scoring + report)
+fastapi>=0.111
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9   # required by FastAPI for file uploads
+requests>=2.31            # used in notebook demo cell
+
